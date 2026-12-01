@@ -12,12 +12,10 @@ struct HTMLMessageView: View {
         VStack(alignment: .leading, spacing: 6) {
             WebContainer(html: Self.document(html, allowImages: allowImages), height: $height)
                 .frame(height: height)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay(Rectangle().strokeBorder(Theme.border, lineWidth: 1))
             if !allowImages {
-                Button("Load remote images") { allowImages = true }
-                    .font(.caption2)
-                    .buttonStyle(.plain)
-                    .foregroundStyle(Theme.muted)
+                Button(">>LOAD REMOTE IMAGES") { allowImages = true }
+                    .buttonStyle(.term)
             }
         }
     }

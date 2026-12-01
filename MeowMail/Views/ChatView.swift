@@ -6,21 +6,26 @@ import UniformTypeIdentifiers
 struct ChatView: View {
     @Environment(AppStore.self) private var store
     var thread: MailThread
+    var onBack: (() -> Void)? = nil
     @State private var draft = Draft()
 
     var body: some View {
         VStack(spacing: 0) {
             header
-            Divider()
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
+                        if thread.isPartial {
+                            Readout(text: "[..] LOADING MESSAGES", tone: .idle)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                        }
                         ForEach(Array(thread.messages.enumerated()), id: \.element.id) { index, message in
                             MessageRow(message: message, grouped: isGrouped(index))
                                 .id(message.id)
                         }
                     }
-                    .padding(.vertical, 12)
+                    .padding(.vertical, 6)
                 }
                 .onAppear { proxy.scrollTo(thread.messages.last?.id, anchor: .bottom) }
                 .onChange(of: thread.messages.count) {
@@ -29,20 +34,23 @@ struct ChatView: View {
             }
             Composer(draft: $draft, thread: thread)
         }
-        .background(Theme.content)
+        .background(Theme.bg)
         .onAppear { resetDraft() }
         .onChange(of: thread.messages.count) { resetDraftIfEmpty() }
+        .onChange(of: thread.isPartial) { refreshQuote() }
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(thread.subject).font(.headline).lineLimit(2)
-            Text("\(thread.participants.count) people · \(thread.messages.count) messages")
-                .font(.caption)
-                .foregroundStyle(Theme.muted)
+        PaneHeader {
+            HStack(spacing: 10) {
+                if let onBack {
+                    Button("[<]", action: onBack).buttonStyle(.term).accessibilityLabel("Back")
+                }
+                Text(thread.subject).truncationMode(.tail)
+            }
+        } trailing: {
+            Readout(text: "PPL:\(thread.participants.count) MSG:\(thread.messages.count)", tone: .idle)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
     }
 
     private func isGrouped(_ index: Int) -> Bool {
@@ -59,6 +67,18 @@ struct ChatView: View {
         draft = .reply(to: thread, account: store.selectedEmail ?? "")
     }
 
+    /// A thread opened before its messages loaded has nothing to quote yet; fill
+    /// the quote in once they arrive, keeping anything already typed.
+    private func refreshQuote() {
+        let fresh = Draft.reply(to: thread, account: store.selectedEmail ?? "")
+        draft.quoted = fresh.quoted
+        draft.quotedHTML = fresh.quotedHTML
+        draft.inReplyTo = fresh.inReplyTo
+        draft.references = fresh.references
+        if draft.to.isEmpty { draft.to = fresh.to }
+        if draft.cc.isEmpty { draft.cc = fresh.cc }
+    }
+
     private func resetDraftIfEmpty() {
         if draft.body.isEmpty && draft.attachments.isEmpty { resetDraft() }
     }
@@ -73,50 +93,42 @@ private struct MessageRow: View {
     @State private var loadingAttachment: String?
 
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            if grouped {
-                Color.clear.frame(width: 40, height: 1)
-            } else {
-                Avatar(address: message.from)
+        VStack(alignment: .leading, spacing: 2) {
+            if !grouped { heading }
+            content
+            if !message.attachments.isEmpty { attachmentChips }
+            if canToggle {
+                Button(showOriginal ? "[-] HIDE QUOTED" : "[+] SHOW QUOTED") { showOriginal.toggle() }
+                    .buttonStyle(.term)
             }
-            VStack(alignment: .leading, spacing: 4) {
-                if !grouped { heading }
-                content
-                if !message.attachments.isEmpty { attachmentChips }
-                if canToggle {
-                    Button(showOriginal ? "Hide original" : "Show original") { showOriginal.toggle() }
-                        .font(.caption2)
-                        .buttonStyle(.plain)
-                        .foregroundStyle(Theme.muted)
-                }
-            }
-            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 14)
-        .padding(.top, grouped ? 2 : 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10)
+        .padding(.top, grouped ? 2 : 6)
+        .padding(.bottom, 4)
+        .overlay(alignment: .top) {
+            if !grouped { Rectangle().fill(Theme.border).frame(height: 1) }
+        }
         .quickLookPreview($previewURL)
     }
 
     private var canToggle: Bool { !message.isRichLayout && message.fullText != message.chatText }
 
     private var heading: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(message.isFromMe ? "You" : message.from.display)
+        VStack(alignment: .leading, spacing: 0) {
+            (Text("[\(message.date.lineStamp)] ").foregroundColor(Theme.muted)
+                + Text(message.isFromMe ? "YOU" : message.from.display.uppercased())
                     .fontWeight(.semibold)
-                    .foregroundStyle(message.isFromMe ? Theme.accent : Theme.color(for: message.from.email))
-                Text(message.date.formatted(date: .abbreviated, time: .shortened))
-                    .font(.caption2)
-                    .foregroundStyle(Theme.muted)
-            }
-            Text(recipients).font(.caption2).foregroundStyle(Theme.muted).lineLimit(2)
+                    .foregroundColor(message.isFromMe ? Theme.accent : Theme.text))
+                .font(.mono(Theme.body))
+            Text(recipients).font(.mono(Theme.small)).foregroundStyle(Theme.muted).lineLimit(2)
         }
     }
 
     private var recipients: String {
         let to = message.to.map(\.firstName).joined(separator: ", ")
         let cc = message.cc.map(\.firstName).joined(separator: ", ")
-        return cc.isEmpty ? "to \(to)" : "to \(to) · cc \(cc)"
+        return (cc.isEmpty ? "TO \(to)" : "TO \(to) // CC \(cc)").uppercased()
     }
 
     @ViewBuilder private var content: some View {
@@ -124,12 +136,15 @@ private struct MessageRow: View {
             HTMLMessageView(html: html)
         } else {
             Text(LinkedText.make(showOriginal ? message.fullText : message.chatText))
+                .font(.mono(Theme.body))
+                .lineSpacing(Theme.body * 0.4)
+                .tint(Theme.accent)
                 .textSelection(.enabled)
         }
     }
 
     private var attachmentChips: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 2) {
             ForEach(message.attachments) { attachment in
                 Button {
                     Task {
@@ -139,20 +154,13 @@ private struct MessageRow: View {
                     }
                 } label: {
                     HStack(spacing: 8) {
-                        if loadingAttachment == attachment.id {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Image(systemName: "doc.fill")
-                        }
-                        VStack(alignment: .leading) {
-                            Text(attachment.filename).lineLimit(1)
-                            Text(attachment.sizeText).font(.caption2).foregroundStyle(Theme.muted)
-                        }
+                        Text(loadingAttachment == attachment.id ? "[..]" : ">>OPEN")
+                        Text(attachment.filename).lineLimit(1).truncationMode(.middle)
+                        Text(attachment.sizeText.uppercased()).foregroundStyle(Theme.muted)
                     }
-                    .padding(10)
-                    .background(Theme.sidebar, in: RoundedRectangle(cornerRadius: 8))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.term(active: loadingAttachment == attachment.id))
+                .accessibilityLabel("Open \(attachment.filename)")
             }
         }
         .padding(.top, 4)
@@ -160,9 +168,14 @@ private struct MessageRow: View {
 }
 
 enum LinkedText {
-    /// Makes web addresses in plain text tappable.
+    /// Colours questions and makes web addresses in plain text tappable.
     static func make(_ text: String) -> AttributedString {
         var result = AttributedString(text)
+        for range in QuestionFinder.ranges(in: text) {
+            guard let start = AttributedString.Index(range.lowerBound, within: result),
+                  let end = AttributedString.Index(range.upperBound, within: result) else { continue }
+            result[start..<end].foregroundColor = Theme.question
+        }
         guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return result }
         for match in detector.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
             guard let url = match.url, let range = Range(match.range, in: text),
@@ -189,7 +202,7 @@ struct Composer: View {
     private var isTooLarge: Bool { draft.attachmentBytes > Draft.attachmentLimit }
 
     private var canSend: Bool {
-        !isSending && !isTooLarge && !draft.toAddresses.isEmpty
+        !isSending && !isTooLarge && thread?.isPartial != true && !draft.toAddresses.isEmpty
             && !(draft.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && draft.attachments.isEmpty)
     }
 
@@ -199,65 +212,48 @@ struct Composer: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 4) {
             if thread != nil {
-                Button {
-                    showRecipients.toggle()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: showRecipients ? "chevron.down" : "chevron.right")
-                        Text(summary).lineLimit(1)
-                    }
-                    .font(.caption)
-                    .foregroundStyle(Theme.muted)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Edit recipients")
+                Button("\(showRecipients ? "[-]" : "[+]") \(summary)") { showRecipients.toggle() }
+                    .buttonStyle(.term)
+                    .lineLimit(1)
+                    .accessibilityLabel("Edit recipients")
             }
             if showRecipients || thread == nil {
-                recipientField("To", text: $draft.to)
-                recipientField("Cc", text: $draft.cc)
+                recipientField("TO", text: $draft.to)
+                recipientField("CC", text: $draft.cc)
             }
             if !draft.attachments.isEmpty { pendingAttachments }
             if isTooLarge {
-                Text("Attachments are over Gmail's 25 MB limit.")
-                    .font(.caption)
-                    .foregroundStyle(Theme.unread)
+                Warning(text: "ATTACHMENTS ARE OVER GMAIL'S 25 MB LIMIT")
             }
-            HStack(alignment: .bottom, spacing: 8) {
-                Button { showFiles = true } label: { Image(systemName: "paperclip") }
-                    .buttonStyle(.plain)
+            TextField("", text: $draft.body,
+                      prompt: Text(thread == nil ? "WRITE YOUR EMAIL" : "REPLY").foregroundStyle(Theme.muted),
+                      axis: .vertical)
+                .lineLimit(1...8)
+                .termInput()
+                .font(.mono(Theme.body))
+            HStack(spacing: 16) {
+                Button(">>FILE") { showFiles = true }
+                    .buttonStyle(.term)
                     .accessibilityLabel("Attach file")
-
-                PhotosPicker(selection: $photos, matching: .images) {
-                    Image(systemName: "photo")
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Attach photo")
-
-                TextField(thread == nil ? "Write your email" : "Reply", text: $draft.body, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .lineLimit(1...8)
-                    .padding(8)
-                    .background(Theme.field, in: RoundedRectangle(cornerRadius: 8))
-
-                Button {
+                PhotosPicker(">>PHOTO", selection: $photos, matching: .images)
+                    .buttonStyle(.term)
+                    .accessibilityLabel("Attach photo")
+                Spacer()
+                Button(isSending ? ">>SENDING..." : ">>SEND") {
                     if newPeople.isEmpty { send() } else { confirmNewPeople = true }
-                } label: {
-                    if isSending {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: "paperplane.fill")
-                    }
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(canSend ? Theme.accent : Theme.muted)
+                .buttonStyle(.term(active: isSending))
                 .disabled(!canSend)
+                .keyboardShortcut(.return, modifiers: .command)
                 .accessibilityLabel("Send")
             }
         }
-        .padding(12)
-        .background(Theme.sidebar)
+        .padding(.vertical, 6)
+        .padding(.horizontal, 10)
+        .background(Theme.bg)
+        .hairline(.top)
         .fileImporter(isPresented: $showFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             guard case .success(let urls) = result else { return }
             for url in urls { addFile(url) }
@@ -265,25 +261,24 @@ struct Composer: View {
         .onChange(of: photos) { _, items in
             Task { await addPhotos(items) }
         }
-        .confirmationDialog("Add \(newPeople.map(\.email).joined(separator: ", "))?",
+        .confirmationDialog("ADD \(newPeople.map(\.email).joined(separator: ", "))?",
                             isPresented: $confirmNewPeople, titleVisibility: .visible) {
-            Button("Send") { send() }
+            Button(">>SEND") { send() }
         } message: {
-            Text("They'll be able to read the earlier messages quoted in this reply.")
+            Text("THEY WILL BE ABLE TO READ THE EARLIER MESSAGES QUOTED IN THIS REPLY.")
         }
     }
 
     private var summary: String {
         let people = (draft.toAddresses + draft.ccAddresses).map(\.firstName).joined(separator: ", ")
-        return "Reply to \(people)"
+        return "REPLY TO \(people.uppercased())"
     }
 
     private func recipientField(_ label: String, text: Binding<String>) -> some View {
-        HStack {
-            Text(label).font(.caption).foregroundStyle(Theme.muted).frame(width: 24, alignment: .leading)
-            TextField("name@example.com, …", text: text)
-                .textFieldStyle(.plain)
-                .font(.callout)
+        HStack(spacing: 12) {
+            Text(label).frame(width: 24, alignment: .leading)
+            TextField("", text: text, prompt: Text("name@example.com, ...").foregroundStyle(Theme.muted))
+                .termInput()
                 .autocorrectionDisabled()
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
@@ -293,21 +288,13 @@ struct Composer: View {
     }
 
     private var pendingAttachments: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack {
-                ForEach(draft.attachments) { attachment in
-                    HStack(spacing: 4) {
-                        Text(attachment.filename).font(.caption).lineLimit(1)
-                        Button {
-                            draft.attachments.removeAll { $0.id == attachment.id }
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                        }
-                        .buttonStyle(.plain)
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(draft.attachments) { attachment in
+                HStack(spacing: 8) {
+                    Button("[X]") { draft.attachments.removeAll { $0.id == attachment.id } }
+                        .buttonStyle(.term)
                         .accessibilityLabel("Remove \(attachment.filename)")
-                    }
-                    .padding(6)
-                    .background(Theme.field, in: Capsule())
+                    Text(attachment.filename).lineLimit(1).truncationMode(.middle)
                 }
             }
         }
@@ -317,7 +304,7 @@ struct Composer: View {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         guard let data = try? Data(contentsOf: url) else {
-            store.errorMessage = "Couldn't read \(url.lastPathComponent)."
+            store.errorMessage = "COULD NOT READ \(url.lastPathComponent)"
             return
         }
         let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
@@ -358,24 +345,23 @@ struct NewEmailView: View {
     @State private var draft = Draft()
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                TextField("Subject", text: $draft.subject)
-                    .textFieldStyle(.plain)
-                    .font(.headline)
-                    .padding(12)
-                Divider()
-                Spacer()
-                Composer(draft: $draft, thread: nil) { dismiss() }
+        VStack(spacing: 0) {
+            PaneHeader {
+                Text("NEW EMAIL")
+            } trailing: {
+                Button(">>CANCEL") { dismiss() }.buttonStyle(.term)
             }
-            .background(Theme.content)
-            .navigationTitle("New email")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                }
-            }
+            TextField("", text: $draft.subject, prompt: Text("SUBJECT").foregroundStyle(Theme.muted))
+                .textFieldStyle(.plain)
+                .font(.mono(Theme.body))
+                .padding(.vertical, 6)
+                .padding(.horizontal, 10)
+                .hairline()
+            Spacer()
+            Composer(draft: $draft, thread: nil) { dismiss() }
         }
+        .background(Theme.bg)
+        .foregroundStyle(Theme.text)
         #if os(macOS)
         .frame(width: 520, height: 420)
         #endif

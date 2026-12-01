@@ -13,7 +13,10 @@ talks directly to Gmail, and sign-in tokens stay in each device's Keychain.
    this, sign-ins expire every 7 days. Skip Google's verification; it's only
    needed for public apps.
 6. Under **Clients**, create a client of type **iOS** with bundle ID
-   `dev.jaderowland.meowmail`, then copy the client ID.
+   `dev.jaderowland.meowmail`, then copy the client ID into
+   `MeowMail/Core/GoogleConfig.swift`. It's public by design (iOS clients have no
+   secret), so it's safe to ship in the app. If you leave it empty there, the
+   app asks for it on first launch instead.
 
 On sign-in Google shows an "unverified app" warning. Choose **Advanced**, then
 **Go to meowmail**.
@@ -31,8 +34,7 @@ the Google setup, see [Trying it without signing in](#trying-it-without-signing-
 2. In the bar at the top of the Xcode window, check that it says **MeowMail** and
    **My Mac**. If it shows an iPhone, click the name and choose **My Mac**.
 3. Press the **▶** button or **Cmd+R**. The app builds and its window opens.
-4. On first launch, paste the client ID from step 1.6, then connect your Gmail
-   accounts.
+4. On first launch, connect your Gmail accounts.
 
 To stop the app, press the **■** button or **Cmd+.** in Xcode.
 

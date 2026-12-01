@@ -1,4 +1,5 @@
 import Foundation
+import NaturalLanguage
 
 enum HTMLText {
     /// Converts HTML to readable text. `dropQuotes` removes quoted history blocks.
@@ -102,5 +103,46 @@ enum QuoteStripper {
             }
         }
         return nil
+    }
+}
+
+enum QuestionFinder {
+    private static let closers = CharacterSet(charactersIn: "\"'\u{201D}\u{2019})]*_")
+
+    /// The sentences in `text` that end in a question mark, without surrounding spaces.
+    /// A line break ends a sentence, so a question hard-wrapped across lines only
+    /// matches from the last break.
+    static func ranges(in text: String) -> [Range<String.Index>] {
+        let tokenizer = NLTokenizer(unit: .sentence)
+        tokenizer.string = text
+        var result: [Range<String.Index>] = []
+        tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
+            for line in lineRanges(text, in: range) {
+                let sentence = text[line]
+                let trimmed = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
+                let core = trimmed.trimmingCharacters(in: closers)
+                guard core.hasSuffix("?"),
+                      let start = sentence.firstIndex(where: { !$0.isWhitespace }),
+                      let last = sentence.lastIndex(where: { !$0.isWhitespace }) else { continue }
+                result.append(start..<text.index(after: last))
+            }
+            return true
+        }
+        return result
+    }
+
+    private static func lineRanges(_ text: String, in range: Range<String.Index>) -> [Range<String.Index>] {
+        var lines: [Range<String.Index>] = []
+        var start = range.lowerBound
+        var index = range.lowerBound
+        while index < range.upperBound {
+            if text[index].isNewline {
+                lines.append(start..<index)
+                start = text.index(after: index)
+            }
+            index = text.index(after: index)
+        }
+        lines.append(start..<range.upperBound)
+        return lines
     }
 }

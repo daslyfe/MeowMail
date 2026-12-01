@@ -6,58 +6,46 @@ struct AccountRail: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 12) {
+            VStack(spacing: 8) {
                 ForEach(store.accounts) { account in
                     Button { store.select(account: account.email) } label: { icon(account) }
-                        .buttonStyle(.plain)
+                        .buttonStyle(RowButtonStyle(selected: account.email == store.selectedEmail))
                         .accessibilityLabel(account.email)
                         .contextMenu {
-                            Button("Remove account", role: .destructive) { confirmRemove = account.email }
+                            Button("REMOVE ACCOUNT", role: .destructive) { confirmRemove = account.email }
                         }
                 }
-                Button { Task { await store.addAccount() } } label: {
-                    Image(systemName: "plus")
-                        .font(.title3)
-                        .frame(width: 48, height: 48)
-                        .background(Theme.sidebar, in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Add Gmail account")
+                Button("[+]") { Task { await store.addAccount() } }
+                    .buttonStyle(.term)
+                    .frame(width: 40, height: 40)
+                    .accessibilityLabel("Add Gmail account")
             }
-            .padding(.vertical, 12)
+            .padding(8)
         }
-        .frame(width: 72)
-        .background(Theme.rail)
-        .confirmationDialog("Remove this account from meowmail?", isPresented: Binding(
+        .frame(width: 56)
+        .background(Theme.bg)
+        .confirmationDialog("REMOVE THIS ACCOUNT FROM MEOWMAIL?", isPresented: Binding(
             get: { confirmRemove != nil },
             set: { if !$0 { confirmRemove = nil } }
-        )) {
-            Button("Remove", role: .destructive) {
+        ), titleVisibility: .visible) {
+            Button(">>REMOVE", role: .destructive) {
                 if let confirmRemove { store.removeAccount(confirmRemove) }
             }
         } message: {
-            Text("Your Gmail isn't changed, but this device's channels and pins for it are deleted.")
+            Text("YOUR GMAIL IS NOT CHANGED. THIS DEVICE'S CHANNELS AND PINS FOR IT ARE DELETED.")
         }
     }
 
     private func icon(_ account: Account) -> some View {
-        let selected = account.email == store.selectedEmail
-        return RoundedRectangle(cornerRadius: selected ? 16 : 24)
-            .fill(Theme.color(for: account.email))
-            .frame(width: 48, height: 48)
-            .overlay {
-                Text(account.email.prefix(1).uppercased())
-                    .font(.title3.bold())
-                    .foregroundStyle(.white)
-            }
-            .overlay(alignment: .bottomTrailing) {
+        Text(account.email.prefix(1).uppercased())
+            .font(.mono(18, bold: true))
+            .frame(width: 40, height: 40)
+            .overlay(Rectangle().strokeBorder(Theme.border, lineWidth: 1))
+            .overlay(alignment: .topTrailing) {
                 if account.needsReconnect {
-                    Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.yellow)
+                    Text("!").font(.mono()).foregroundStyle(Theme.accent).padding(.trailing, 3)
                 } else if store.hasNewThreads(account) {
-                    Circle()
-                        .fill(Theme.unread)
-                        .frame(width: 14, height: 14)
-                        .overlay(Circle().stroke(Theme.rail, lineWidth: 3))
+                    Text("*").font(.mono()).foregroundStyle(Theme.accent).padding(.trailing, 3)
                 }
             }
     }
@@ -67,50 +55,73 @@ struct ChannelSidebar: View {
     @Environment(AppStore.self) private var store
     @State private var editing: Channel?
     @State private var composing = false
+    @State private var dropTarget: String?
     var onSelect: (String) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let account = store.selectedAccount {
-                HStack {
-                    Text(account.email)
-                        .font(.headline)
-                        .lineLimit(1)
-                    Spacer()
-                    Button { composing = true } label: { Image(systemName: "square.and.pencil") }
-                        .buttonStyle(.plain)
+                PaneHeader {
+                    Text(account.email).truncationMode(.middle)
+                } trailing: {
+                    Button(">>NEW") { composing = true }
+                        .buttonStyle(.term)
                         .accessibilityLabel("New email")
                 }
-                .padding(14)
-                Divider()
 
                 if account.needsReconnect {
-                    Button("Reconnect this account") { Task { await store.addAccount() } }
-                        .padding(12)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Warning(text: "SIGN-IN EXPIRED")
+                        Button(">>RECONNECT") { Task { await store.addAccount() } }.buttonStyle(.term)
+                    }
+                    .padding(10)
+                    .hairline()
                 }
 
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(account.channels.filter { $0.kind == .all }) { row($0, account: account) }
                         HStack {
-                            Text("PEOPLE").font(.caption.bold()).foregroundStyle(Theme.muted)
-                            Spacer()
-                            Button { editing = Channel(kind: .person, name: "") } label: { Image(systemName: "plus") }
-                                .buttonStyle(.plain)
+                            SectionTitle(title: "PEOPLE")
+                            Button("[+]") { editing = Channel(kind: .person, name: "") }
+                                .buttonStyle(.term)
                                 .accessibilityLabel("New channel")
                         }
                         .padding(.horizontal, 10)
-                        .padding(.top, 14)
+                        .padding(.top, 12)
                         .padding(.bottom, 4)
                         ForEach(account.channels.filter { $0.kind == .person }) { row($0, account: account) }
+                        HStack {
+                            SectionTitle(title: "PROJECTS")
+                            Button("[+]") { editing = Channel(kind: .project, name: "") }
+                                .buttonStyle(.term)
+                                .accessibilityLabel("New project")
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.top, 12)
+                        .padding(.bottom, 4)
+                        ForEach(account.channels.filter { $0.kind == .project }) { channel in
+                            row(channel, account: account)
+                                .overlay {
+                                    if dropTarget == channel.id {
+                                        Rectangle().strokeBorder(Theme.accent, lineWidth: 1)
+                                    }
+                                }
+                                .dropDestination(for: String.self) { ids, _ in
+                                    for id in ids { store.addToProject(thread: id, project: channel.id) }
+                                    return !ids.isEmpty
+                                } isTargeted: { targeted in
+                                    if targeted { dropTarget = channel.id } else if dropTarget == channel.id { dropTarget = nil }
+                                }
+                        }
                     }
-                    .padding(8)
+                    .padding(.vertical, 4)
                 }
             }
             Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.sidebar)
+        .background(Theme.bg)
         .sheet(item: $editing) { ChannelEditor(channel: $0) }
         .sheet(isPresented: $composing) { NewEmailView() }
     }
@@ -120,24 +131,27 @@ struct ChannelSidebar: View {
         let selected = channel.id == store.selectedChannelID
         return Button { onSelect(channel.id) } label: {
             HStack(spacing: 8) {
-                Text("#").foregroundStyle(Theme.muted)
-                Text(channel.name)
+                Text("# \(channel.name)")
                     .fontWeight(count > 0 ? .semibold : .regular)
                     .lineLimit(1)
                 Spacer()
-                if count > 0 { CountBadge(count: count) }
+                if count > 0 {
+                    Text("NEW:\(count > 99 ? "99+" : "\(count)")")
+                        .foregroundStyle(selected ? Theme.bg : Theme.accent)
+                }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .padding(.vertical, 6)
             .frame(maxWidth: .infinity)
-            .background(selected ? Theme.field : .clear, in: RoundedRectangle(cornerRadius: 6))
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(RowButtonStyle(selected: selected))
         .contextMenu {
             if channel.kind == .person {
-                Button("Edit channel") { editing = channel }
-                Button("Delete channel", role: .destructive) { store.deleteChannel(channel.id) }
+                Button("EDIT CHANNEL") { editing = channel }
+                Button("DELETE CHANNEL", role: .destructive) { store.deleteChannel(channel.id) }
+            } else if channel.kind == .project {
+                Button("RENAME PROJECT") { editing = channel }
+                Button("DELETE PROJECT", role: .destructive) { store.deleteChannel(channel.id) }
             }
         }
     }
@@ -160,61 +174,82 @@ struct ChannelEditor: View {
             .map { $0 }
     }
 
+    private var isProject: Bool { channel.kind == .project }
+
+    private var canSave: Bool {
+        !channel.name.trimmingCharacters(in: .whitespaces).isEmpty && (isProject || !parsed.isEmpty)
+    }
+
     var body: some View {
-        NavigationStack {
-            Form {
-                TextField("Channel name", text: $channel.name)
-                    .autocorrectionDisabled()
-                Section("Email addresses") {
-                    TextField("moosella4@gmail.com, other@example.com", text: $addressText, axis: .vertical)
+        VStack(spacing: 0) {
+            PaneHeader {
+                Text(channel.name.isEmpty ? (isProject ? "NEW PROJECT" : "NEW CHANNEL") : "# \(channel.name)")
+            } trailing: {
+                Button(">>CANCEL") { dismiss() }.buttonStyle(.term)
+                Button(">>SAVE") {
+                    if !isProject { channel.addresses = parsed }
+                    store.saveChannel(channel)
+                    dismiss()
+                }
+                .buttonStyle(.term)
+                .disabled(!canSave)
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    SectionTitle(title: isProject ? "PROJECT" : "CHANNEL")
+                    TextField("", text: $channel.name, prompt: Text("NAME").foregroundStyle(Theme.muted))
+                        .termInput()
+                        .autocorrectionDisabled()
+                    if !isProject { addressFields }
+                }
+                .padding(12)
+            }
+        }
+        .background(Theme.bg)
+        .foregroundStyle(Theme.text)
+        .onAppear { addressText = channel.addresses.sorted().joined(separator: ", ") }
+        #if os(macOS)
+        .frame(width: 440, height: isProject ? 160 : 520)
+        #endif
+    }
+
+    @ViewBuilder private var addressFields: some View {
+                    SectionTitle(title: "EMAIL ADDRESSES").padding(.top, 8)
+                    TextField("", text: $addressText,
+                              prompt: Text("name@example.com, other@example.com").foregroundStyle(Theme.muted),
+                              axis: .vertical)
+                        .termInput()
                         .autocorrectionDisabled()
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
                         .keyboardType(.emailAddress)
                         #endif
-                }
-                Section("People you've emailed") {
-                    TextField("Filter", text: $filter)
-                    ForEach(suggestions, id: \.email) { person in
-                        Button {
-                            addressText = (Array(parsed).sorted() + [person.email]).joined(separator: ", ")
-                            if channel.name.isEmpty { channel.name = person.firstName.lowercased() }
-                        } label: {
-                            VStack(alignment: .leading) {
-                                Text(person.display)
-                                Text(person.email).font(.caption).foregroundStyle(Theme.muted)
+                    SectionTitle(title: "PEOPLE YOU'VE EMAILED").padding(.top, 8)
+                    TextField("", text: $filter, prompt: Text("FILTER").foregroundStyle(Theme.muted))
+                        .termInput()
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(suggestions, id: \.email) { person in
+                            Button {
+                                addressText = (Array(parsed).sorted() + [person.email]).joined(separator: ", ")
+                                if channel.name.isEmpty { channel.name = person.firstName.lowercased() }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 0) {
+                                    Text(person.display)
+                                    Text(person.email).font(.mono(Theme.small)).foregroundStyle(Theme.muted)
+                                }
+                                .padding(.vertical, 4)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             }
+                            .buttonStyle(RowButtonStyle(selected: false))
                         }
-                        .buttonStyle(.plain)
                     }
-                }
-            }
-            .formStyle(.grouped)
-            .navigationTitle(channel.name.isEmpty ? "New channel" : channel.name)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
-                        channel.addresses = parsed
-                        store.saveChannel(channel)
-                        dismiss()
-                    }
-                    .disabled(channel.name.trimmingCharacters(in: .whitespaces).isEmpty || parsed.isEmpty)
-                }
-            }
-        }
-        .onAppear { addressText = channel.addresses.sorted().joined(separator: ", ") }
-        #if os(macOS)
-        .frame(width: 440, height: 520)
-        #endif
     }
 }
 
 struct ThreadList: View {
     @Environment(AppStore.self) private var store
     var channel: Channel
+    var onBack: (() -> Void)? = nil
     var onOpen: (String) -> Void
     @State private var query = ""
 
@@ -229,88 +264,124 @@ struct ThreadList: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            #if os(macOS)
-            HStack {
-                Text("# \(channel.name)").font(.headline)
-                Spacer()
+            PaneHeader {
+                HStack(spacing: 10) {
+                    if let onBack {
+                        Button("[<]", action: onBack).buttonStyle(.term).accessibilityLabel("Back")
+                    }
+                    Text("# \(channel.name)")
+                }
+            } trailing: {
                 if store.isSyncing {
-                    ProgressView().controlSize(.small)
+                    Readout(text: "[..]", tone: .idle)
                 } else {
-                    Button { Task { await store.sync() } } label: { Image(systemName: "arrow.clockwise") }
-                        .buttonStyle(.plain)
+                    Button("[R]") { Task { await store.sync() } }
+                        .buttonStyle(.term)
                         .keyboardShortcut("r")
-                        .help("Refresh")
+                        .help("REFRESH")
+                        .accessibilityLabel("Refresh")
                 }
             }
-            .padding(14)
-            #endif
-            TextField("Search Gmail", text: $query)
-                .textFieldStyle(.roundedBorder)
-                .padding(.horizontal, 12)
-                .padding(.bottom, 8)
-                .onSubmit { Task { await store.search(query) } }
-                .onChange(of: query) { _, value in
-                    if value.isEmpty { store.searchResults = nil }
+            HStack {
+                TextField("", text: $query, prompt: Text("SEARCH GMAIL").foregroundStyle(Theme.muted))
+                    .textFieldStyle(.plain)
+                    .font(.mono())
+                    .autocorrectionDisabled()
+                    .onSubmit { store.search(query) }
+                    .onChange(of: query) { _, value in
+                        if value.isEmpty { store.clearSearch() }
+                    }
+                if store.isSearching {
+                    Readout(text: "> SEARCHING...", tone: .alert)
+                } else if let ids = store.searchResults {
+                    Readout(text: "HITS:\(ids.count)", tone: .idle)
                 }
+            }
+            .padding(.vertical, 2)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 22)
+            .hairline()
             ScrollView {
-                LazyVStack(spacing: 2) {
+                LazyVStack(spacing: 0) {
                     ForEach(rows) { row($0) }
                 }
-                .padding(8)
             }
             .refreshable { await store.sync() }
             .overlay {
                 if rows.isEmpty {
-                    Text(store.isSyncing ? "Loading…" : "No threads here yet")
-                        .foregroundStyle(Theme.muted)
+                    Prompt(message: emptyMessage)
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Theme.content)
+        .background(Theme.bg)
+    }
+
+    private var emptyMessage: String {
+        if store.isSearching { return "SEARCHING" }
+        if store.searchResults != nil { return "NO MATCHES" }
+        if store.isSyncing { return "LOADING" }
+        return channel.kind == .project ? "DRAG THREADS HERE" : "NO THREADS HERE YET"
+    }
+
+    private var projects: [Channel] {
+        store.selectedAccount?.channels.filter { $0.kind == .project } ?? []
     }
 
     private func row(_ thread: MailThread) -> some View {
         let pinned = channel.pinned.contains(thread.id)
         let selected = thread.id == store.selectedThreadID
+        let secondary = selected ? Theme.bg : Theme.muted
         return Button { onOpen(thread.id) } label: {
-            HStack(alignment: .top, spacing: 10) {
-                Avatar(address: thread.messages.last?.from ?? Address(email: "?"), size: 36)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 4) {
-                        if pinned {
-                            Image(systemName: "pin.fill").font(.caption2).foregroundStyle(Theme.accent)
-                        }
-                        Text(thread.subject)
-                            .fontWeight(thread.isUnread ? .bold : .regular)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        Text(thread.lastDate.chatStamp).font(.caption2).foregroundStyle(Theme.muted)
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 6) {
+                    if thread.isUnread {
+                        Text("*").foregroundStyle(selected ? Theme.bg : Theme.accent)
                     }
-                    Text(senders(thread)).font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
-                    HStack(spacing: 4) {
-                        if thread.attachmentCount > 0 {
-                            Image(systemName: "paperclip").font(.caption2).foregroundStyle(Theme.muted)
-                        }
-                        Text(thread.snippet).font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
+                    if pinned {
+                        Text("[P]").foregroundStyle(selected ? Theme.bg : Theme.accent)
                     }
+                    Text(thread.subject)
+                        .fontWeight(thread.isUnread ? .semibold : .regular)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(thread.lastDate.chatStamp).foregroundStyle(secondary)
                 }
-                if thread.isUnread {
-                    Circle().fill(Theme.unread).frame(width: 8, height: 8).padding(.top, 5)
+                Text(senders(thread).uppercased()).foregroundStyle(secondary).lineLimit(1)
+                HStack(spacing: 6) {
+                    if thread.attachmentCount > 0 {
+                        Text("FILES:\(thread.attachmentCount)").foregroundStyle(secondary)
+                    }
+                    Text(thread.snippet).foregroundStyle(secondary).lineLimit(1)
                 }
             }
-            .padding(8)
-            .background(selected ? Theme.field : .clear, in: RoundedRectangle(cornerRadius: 6))
-            .contentShape(Rectangle())
+            .padding(.vertical, 6)
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .hairline()
         }
-        .buttonStyle(.plain)
+        .buttonStyle(RowButtonStyle(selected: selected))
+        .draggable(thread.id)
         .contextMenu {
-            Button(pinned ? "Unpin" : "Pin to top of channel") {
+            Button(pinned ? "UNPIN" : "PIN TO TOP OF CHANNEL") {
                 store.togglePin(thread: thread.id, channel: channel.id)
+            }
+            let available = projects.filter { !$0.threadIDs.contains(thread.id) }
+            if !available.isEmpty {
+                Menu("ADD TO PROJECT") {
+                    ForEach(available) { project in
+                        Button(project.name) { store.addToProject(thread: thread.id, project: project.id) }
+                    }
+                }
+            }
+            if channel.kind == .project {
+                Button("REMOVE FROM PROJECT", role: .destructive) {
+                    store.removeFromProject(thread: thread.id, project: channel.id)
+                }
             }
         }
         .swipeActions {
-            Button(pinned ? "Unpin" : "Pin") { store.togglePin(thread: thread.id, channel: channel.id) }
+            Button(pinned ? "UNPIN" : "PIN") { store.togglePin(thread: thread.id, channel: channel.id) }
         }
     }
 

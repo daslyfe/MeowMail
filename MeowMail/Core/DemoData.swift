@@ -53,13 +53,20 @@ enum DemoData {
         var priyaChannel = Channel(kind: .person, name: "priya")
         priyaChannel.addresses = [priya.email]
 
-        var account = Account(email: me, channels: [timeline, samChannel, priyaChannel])
+        let venue = MailThread(id: "venue", historyID: "1", snippet: "Load-in is at 4.", messages: [
+            message("v1", "venue", self_, [lee], "Dublin show: tech rider", minutes: 30, labels: ["SENT"],
+                    "Rider attached. What time is load-in? Do you have a spare DI box?"),
+        ])
+        var dublin = Channel(kind: .project, name: "dublin show")
+        dublin.threadIDs = ["venue", "trip"]
+
+        var account = Account(email: me, channels: [timeline, samChannel, priyaChannel, dublin])
         account.lastChecked = now.addingTimeInterval(-3600)
         var work = Account(email: "work@example.com")
         work.lastChecked = now
 
         store.accounts = [account, work]
-        store.threads = [me: Dictionary(uniqueKeysWithValues: [trip, invoice, lunch].map { ($0.id, $0) })]
+        store.threads = [me: Dictionary(uniqueKeysWithValues: [trip, invoice, lunch, venue].map { ($0.id, $0) })]
         store.selectedEmail = me
         store.selectedChannelID = timeline.id
         if let index = ProcessInfo.processInfo.arguments.firstIndex(of: "-demoThread"),

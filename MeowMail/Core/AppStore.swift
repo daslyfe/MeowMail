@@ -4,6 +4,12 @@ import Observation
 @MainActor
 @Observable
 final class AppStore {
+    /// Threads and history position are saved together, so they always match.
+    private struct ThreadCache: Codable {
+        var historyID: String?
+        var threads: [String: MailThread]
+    }
+
     private struct SavedState: Codable {
         var accounts: [Account]
         var selectedEmail: String?
@@ -18,6 +24,7 @@ final class AppStore {
     var selectedChannelID: String?
     var selectedThreadID: String?
     var searchResults: [String]?
+    var isSearching = false
     var isSyncing = false
     var errorMessage: String?
 
@@ -26,10 +33,15 @@ final class AppStore {
     private let signIn = GoogleSignIn()
     private var lastSync = Date.distantPast
     private var pausedUntil: [String: Date] = [:]
+    private var searchTask: Task<Void, Never>?
+    /// Where each account's next sync resumes in Gmail's change history.
+    private var historyIDs: [String: String] = [:]
 
     init(demo: Bool = false) {
         isDemo = demo
-        clientID = UserDefaults.standard.string(forKey: "googleClientID") ?? ""
+        clientID = GoogleConfig.isBuiltIn
+            ? GoogleConfig.clientID
+            : UserDefaults.standard.string(forKey: "googleClientID") ?? ""
         if demo {
             DemoData.load(into: self)
         } else {
@@ -84,7 +96,7 @@ final class AppStore {
     func select(account email: String) {
         selectedEmail = email
         selectedThreadID = nil
-        searchResults = nil
+        clearSearch()
         mutateAccount(email) { $0.lastChecked = Date() }
         selectedChannelID = selectedAccount?.channels.first?.id
         save()
@@ -94,33 +106,48 @@ final class AppStore {
     func open(channel id: String) {
         selectedChannelID = id
         selectedThreadID = nil
-        searchResults = nil
+        clearSearch()
         guard let selectedEmail else { return }
         mutateChannel(selectedEmail, id) { $0.lastChecked = Date() }
         save()
     }
 
+    /// Downloads the bodies of a thread that only has headers, and marks it read.
     func open(thread id: String) {
         selectedThreadID = id
-        guard let selectedEmail, let thread = threads[selectedEmail]?[id], thread.isUnread else { return }
-        var updated = thread
-        updated.messages = thread.messages.map { message in
-            var copy = message
-            copy.labels.remove("UNREAD")
-            return copy
-        }
-        threads[selectedEmail]?[id] = updated
-        guard !isDemo else { return }
+        guard let selectedEmail, let thread = threads[selectedEmail]?[id] else { return }
+        let unreadIDs = Set(thread.messages.filter(\.isUnread).map(\.id))
+        if !unreadIDs.isEmpty { setUnread(false, ids: unreadIDs, thread: id, account: selectedEmail) }
+        guard !isDemo, !unreadIDs.isEmpty || thread.isPartial else { return }
         let api = api(selectedEmail)
         Task {
-            do {
-                try await api.markRead(threadID: id)
-                saveThreads(selectedEmail)
-            } catch {
-                threads[selectedEmail]?[id]?.messages = thread.messages
-                report(error, account: selectedEmail, background: true)
+            if thread.isPartial {
+                do {
+                    try await download([id], account: selectedEmail)
+                    // The download may have finished before Gmail recorded the read.
+                    setUnread(false, ids: unreadIDs, thread: id, account: selectedEmail)
+                } catch {
+                    report(error, account: selectedEmail)
+                }
             }
+            if !unreadIDs.isEmpty {
+                do {
+                    try await api.markRead(threadID: id)
+                } catch {
+                    setUnread(true, ids: unreadIDs, thread: id, account: selectedEmail)
+                    report(error, account: selectedEmail, background: true)
+                }
+            }
+            saveThreads(selectedEmail)
         }
+    }
+
+    private func setUnread(_ unread: Bool, ids: Set<String>, thread id: String, account: String) {
+        guard var thread = threads[account]?[id] else { return }
+        for index in thread.messages.indices where ids.contains(thread.messages[index].id) {
+            if unread { thread.messages[index].labels.insert("UNREAD") } else { thread.messages[index].labels.remove("UNREAD") }
+        }
+        threads[account]?[id] = thread
     }
 
     // MARK: Channels and pins
@@ -145,6 +172,23 @@ final class AppStore {
         save()
     }
 
+    func addToProject(thread id: String, project projectID: String) {
+        guard let selectedEmail else { return }
+        mutateChannel(selectedEmail, projectID) { channel in
+            if channel.kind == .project { channel.threadIDs.insert(id) }
+        }
+        save()
+    }
+
+    func removeFromProject(thread id: String, project projectID: String) {
+        guard let selectedEmail else { return }
+        mutateChannel(selectedEmail, projectID) { channel in
+            channel.threadIDs.remove(id)
+            channel.pinned.remove(id)
+        }
+        save()
+    }
+
     func togglePin(thread id: String, channel channelID: String) {
         guard let selectedEmail else { return }
         mutateChannel(selectedEmail, channelID) { channel in
@@ -156,6 +200,7 @@ final class AppStore {
     func removeAccount(_ email: String) {
         accounts.removeAll { $0.email == email }
         threads[email] = nil
+        historyIDs[email] = nil
         Keychain.delete(account: email)
         Task { await tokens.forget(account: email) }
         try? FileManager.default.removeItem(at: threadsURL(email))
@@ -177,7 +222,7 @@ final class AppStore {
             Keychain.save(result.refresh, account: pending)
             await tokens.store(accessToken: result.access, expiresIn: result.expiresIn, account: pending)
             defer { Keychain.delete(account: pending) }
-            let email = try await api(pending).profileEmail()
+            let email = try await api(pending).profile().email
 
             Keychain.save(result.refresh, account: email)
             await tokens.store(accessToken: result.access, expiresIn: result.expiresIn, account: email)
@@ -196,10 +241,11 @@ final class AppStore {
     // MARK: Sync
 
     private static let timelineQuery = "in:inbox -category:promotions -category:social"
+    /// Threads you started have no inbox label until someone replies, so they're listed separately.
+    private static let sentQuery = "in:sent"
     static let syncInterval: TimeInterval = 60
-    // Gmail starts refusing at about 60 requests a minute, so this allows 36.
+    // RequestPacer sets the overall rate; this only bounds how many are in flight.
     private static let batchSize = 3
-    private static let batchPause: Duration = .seconds(5)
 
     /// The Mac app becomes active on every window switch, so this skips syncs that aren't due.
     func syncIfDue() async {
@@ -214,9 +260,15 @@ final class AppStore {
         for account in accounts where !account.needsReconnect {
             if let paused = pausedUntil[account.email], paused > Date() { continue }
             do {
-                try await syncTimeline(account.email)
-                for channel in account.channels where channel.kind == .person {
-                    try await fetch(query: channel.gmailQuery, max: 50, account: account.email)
+                if let start = historyIDs[account.email] {
+                    do {
+                        try await syncHistory(account, since: start)
+                    } catch GmailError.notFound {
+                        // Gmail keeps about a week of history; older than that needs a full sync.
+                        try await fullSync(account)
+                    }
+                } else {
+                    try await fullSync(account)
                 }
             } catch {
                 report(error, account: account.email, background: true)
@@ -224,6 +276,37 @@ final class AppStore {
             // Saved even after a failure, so downloaded threads aren't fetched again.
             saveThreads(account.email)
         }
+    }
+
+    /// Lists the inbox and each person channel. Runs on the first sync and when history has expired.
+    private func fullSync(_ account: Account) async throws {
+        let email = account.email
+        // Read before listing, so changes made meanwhile are replayed by the next sync.
+        let start = try await api(email).profile().historyID
+        try await syncTimeline(email)
+        try await fetch(query: Self.sentQuery, max: 25, account: email)
+        for channel in account.channels where channel.kind == .person {
+            try await fetch(query: channel.gmailQuery, max: 50, account: email)
+        }
+        historyIDs[email] = start
+    }
+
+    /// Asks Gmail only for what changed since the last sync, at 2 units per page of changes.
+    private func syncHistory(_ account: Account, since start: String) async throws {
+        let email = account.email
+        let (records, latest) = try await api(email).history(since: start)
+        let plan = HistoryPlan(records: records, threads: threads[email] ?? [:])
+        threads[email] = plan.threads
+        try await download(Array(plan.downloadFull), account: email)
+        try await download(Array(plan.downloadMetadata), account: email, format: .metadata)
+        let people = account.channels.filter { $0.kind == .person }
+        if !people.isEmpty {
+            try await download(Array(plan.candidates), account: email, format: .metadata) { thread in
+                people.contains { thread.belongs(to: $0) }
+            }
+        }
+        // Only advanced once everything succeeded, so a failed sync replays the same changes.
+        historyIDs[email] = latest
     }
 
     private func syncChannel(_ channel: Channel, account: String) async {
@@ -246,14 +329,16 @@ final class AppStore {
         let stale = threads[account]?.values
             .filter { $0.inTimeline && !listed.contains($0.id) && $0.lastDate >= oldest }
             .map(\.id) ?? []
-        try await download(stale, account: account)
+        try await refresh(stale, account: account)
     }
 
+    /// Downloads listed threads that are new or changed. New ones come as headers
+    /// only, a third of the cost; their messages load when opened.
     @discardableResult
     private func fetch(query: String, max: Int, account: String) async throws -> [ThreadStub] {
         let stubs = try await api(account).listThreads(query: query, max: max)
         let changed = stubs.filter { threads[account]?[$0.id]?.historyID != $0.historyId }.map(\.id)
-        try await download(changed, account: account)
+        try await refresh(changed, account: account)
         // Compare against the list's own value next time, so a thread whose
         // history ID differs between endpoints isn't downloaded on every sync.
         for stub in stubs {
@@ -262,29 +347,45 @@ final class AppStore {
         return stubs
     }
 
-    private func download(_ ids: [String], account: String) async throws {
+    /// Keeps cached threads at the detail they already have; anything new gets headers only.
+    private func refresh(_ ids: [String], account: String) async throws {
+        let full = ids.filter { threads[account]?[$0]?.isPartial == false }
+        try await download(full, account: account)
+        try await download(ids.filter { !full.contains($0) }, account: account, format: .metadata)
+    }
+
+    private func download(_ ids: [String], account: String, format: ThreadFormat = .full,
+                          keep: ((MailThread) -> Bool)? = nil) async throws {
         let api = api(account)
         for start in stride(from: 0, to: ids.count, by: Self.batchSize) {
-            if start > 0 { try await Task.sleep(for: Self.batchPause) }
             let batch = ids[start..<min(start + Self.batchSize, ids.count)]
             try await withThrowingTaskGroup(of: (String, MailThread?).self) { group in
                 for id in batch {
                     group.addTask {
                         do {
-                            return (id, try await api.thread(id))
+                            return (id, try await api.thread(id, format: format))
                         } catch GmailError.notFound {
                             return (id, nil)
                         }
                     }
                 }
                 for try await (id, thread) in group {
+                    if let thread, let keep, !keep(thread) { continue }
                     threads[account, default: [:]][id] = thread
                 }
             }
         }
     }
 
-    func search(_ query: String) async {
+    func clearSearch() {
+        searchTask?.cancel()
+        searchResults = nil
+        isSearching = false
+    }
+
+    /// Starting a new search cancels the previous one, so repeated submits don't stack up requests.
+    func search(_ query: String) {
+        searchTask?.cancel()
         guard let selectedEmail else { return }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -297,11 +398,25 @@ final class AppStore {
                 .map(\.id)
             return
         }
-        do {
-            let stubs = try await fetch(query: trimmed, max: 50, account: selectedEmail)
-            searchResults = stubs.map(\.id).filter { threads[selectedEmail]?[$0] != nil }
-        } catch {
-            report(error, account: selectedEmail)
+        if let paused = pausedUntil[selectedEmail], paused > Date() {
+            let seconds = Int(paused.timeIntervalSinceNow.rounded(.up))
+            errorMessage = "Gmail is limiting requests right now. Try again in \(seconds)s."
+            return
+        }
+        isSearching = true
+        searchTask = Task {
+            defer { if !Task.isCancelled { isSearching = false } }
+            do {
+                let stubs = try await api(selectedEmail).listThreads(query: trimmed, max: 50)
+                guard !Task.isCancelled else { return }
+                // Cached threads show at once; the rest appear as they download.
+                searchResults = stubs.map(\.id)
+                let missing = stubs.filter { threads[selectedEmail]?[$0.id] == nil }.map(\.id)
+                try await download(missing, account: selectedEmail, format: .metadata)
+            } catch {
+                report(error, account: selectedEmail)
+            }
+            saveThreads(selectedEmail)
         }
     }
 
@@ -312,10 +427,9 @@ final class AppStore {
         guard !isDemo else { return true }
         do {
             let raw = MIMEBuilder.build(draft, from: selectedEmail)
-            try await api(selectedEmail).send(raw: raw, threadID: draft.threadID)
-            if let id = draft.threadID {
-                try await download([id], account: selectedEmail)
-            }
+            let threadID = try await api(selectedEmail).send(raw: raw, threadID: draft.threadID)
+            // Also fetches a brand-new thread, so it shows in the timeline before anyone replies.
+            try await download([threadID], account: selectedEmail)
             saveThreads(selectedEmail)
             return true
         } catch {
@@ -397,8 +511,12 @@ final class AppStore {
         selectedEmail = state.selectedEmail ?? accounts.first?.email
         selectedChannelID = selectedAccount?.channels.first?.id
         for account in accounts {
-            if let data = try? Data(contentsOf: threadsURL(account.email)),
-               let mail = try? JSONDecoder().decode([String: MailThread].self, from: data) {
+            guard let data = try? Data(contentsOf: threadsURL(account.email)) else { continue }
+            if let cache = try? JSONDecoder().decode(ThreadCache.self, from: data) {
+                threads[account.email] = cache.threads
+                historyIDs[account.email] = cache.historyID
+            } else if let mail = try? JSONDecoder().decode([String: MailThread].self, from: data) {
+                // Saved before history sync existed, so the next sync is a full one.
                 threads[account.email] = mail
             }
         }
@@ -414,9 +532,10 @@ final class AppStore {
 
     private func saveThreads(_ email: String) {
         guard !isDemo, let mail = threads[email] else { return }
+        let cache = ThreadCache(historyID: historyIDs[email], threads: mail)
         let url = threadsURL(email)
         Task.detached(priority: .utility) {
-            if let data = try? JSONEncoder().encode(mail) {
+            if let data = try? JSONEncoder().encode(cache) {
                 try? data.write(to: url, options: .atomic)
             }
         }

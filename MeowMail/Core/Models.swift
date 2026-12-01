@@ -105,6 +105,22 @@ struct MailThread: Codable, Identifiable, Hashable {
     var historyID: String
     var snippet: String
     var messages: [Message]
+    /// Headers only, with no message bodies, until the thread is opened.
+    /// Optional so caches saved before this field existed still load.
+    private var partial: Bool?
+
+    init(id: String, historyID: String, snippet: String, messages: [Message], isPartial: Bool = false) {
+        self.id = id
+        self.historyID = historyID
+        self.snippet = snippet
+        self.messages = messages
+        self.partial = isPartial ? true : nil
+    }
+
+    var isPartial: Bool {
+        get { partial == true }
+        set { partial = newValue ? true : nil }
+    }
 
     var subject: String {
         let text = messages.first?.subject ?? ""
@@ -133,9 +149,12 @@ struct MailThread: Codable, Identifiable, Hashable {
         messages.allSatisfy { $0.labels.contains("TRASH") || $0.labels.contains("SPAM") }
     }
 
-    /// Whether any message is in the inbox outside the Promotions and Social tabs.
+    /// Whether any message is in the inbox outside the Promotions and Social tabs,
+    /// or the thread is one you started that nobody has answered yet. Sent mail
+    /// never carries the inbox label, so those would otherwise stay hidden.
     var inTimeline: Bool {
-        !isDiscarded && messages.contains {
+        guard !isDiscarded, !messages.isEmpty else { return false }
+        return messages.allSatisfy(\.isFromMe) || messages.contains {
             $0.labels.contains("INBOX")
                 && !$0.labels.contains("CATEGORY_PROMOTIONS")
                 && !$0.labels.contains("CATEGORY_SOCIAL")
@@ -148,6 +167,8 @@ struct MailThread: Codable, Identifiable, Hashable {
             return inTimeline
         case .person:
             return !isDiscarded && !participants.isDisjoint(with: channel.addresses)
+        case .project:
+            return channel.threadIDs.contains(id)
         }
     }
 
@@ -158,7 +179,8 @@ struct MailThread: Codable, Identifiable, Hashable {
 }
 
 struct Channel: Codable, Identifiable, Hashable {
-    enum Kind: String, Codable { case all, person }
+    /// `person` channels match by address; `project` channels hold the threads put in them.
+    enum Kind: String, Codable { case all, person, project }
 
     var id: String = UUID().uuidString
     var kind: Kind
@@ -166,6 +188,24 @@ struct Channel: Codable, Identifiable, Hashable {
     var addresses: Set<String> = []
     var pinned: Set<String> = []
     var lastChecked: Date = Date()
+    var threadIDs: Set<String> = []
+
+    init(kind: Kind, name: String) {
+        self.kind = kind
+        self.name = name
+    }
+
+    /// Fields added later are optional in saved state, so older saves still load.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        kind = try container.decode(Kind.self, forKey: .kind)
+        name = try container.decode(String.self, forKey: .name)
+        addresses = try container.decodeIfPresent(Set<String>.self, forKey: .addresses) ?? []
+        pinned = try container.decodeIfPresent(Set<String>.self, forKey: .pinned) ?? []
+        lastChecked = try container.decodeIfPresent(Date.self, forKey: .lastChecked) ?? Date()
+        threadIDs = try container.decodeIfPresent(Set<String>.self, forKey: .threadIDs) ?? []
+    }
 
     static func timeline() -> Channel { Channel(kind: .all, name: "threads") }
 

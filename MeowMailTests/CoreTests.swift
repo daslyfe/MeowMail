@@ -46,7 +46,6 @@ final class CoreTests: XCTestCase {
         XCTAssertTrue(thread([message()]).inTimeline)
         XCTAssertFalse(thread([message(labels: ["INBOX", "CATEGORY_PROMOTIONS"])]).inTimeline)
         XCTAssertFalse(thread([message(labels: ["INBOX", "CATEGORY_SOCIAL"])]).inTimeline)
-        XCTAssertFalse(thread([message(labels: ["SENT"])]).inTimeline)
     }
 
     func testPersonChannelMatchesCcEvenInPromotions() {
@@ -86,6 +85,24 @@ final class CoreTests: XCTestCase {
         var draft = Draft.reply(to: thread([message(to: ["me@gmail.com"])]), account: "me@gmail.com")
         draft.cc = "new@x.com"
         XCTAssertEqual(draft.newRecipients(comparedTo: thread([message(to: ["me@gmail.com"])])).map(\.email), ["new@x.com"])
+    }
+
+    func testReplyQuoteDoesNotDoubleCRLFLines() {
+        let original = message(to: ["me@gmail.com"], text: "one\r\ntwo")
+        let draft = Draft.reply(to: thread([original]), account: "me@gmail.com")
+        XCTAssertTrue(draft.quoted.hasSuffix("\n> one\n> two"))
+    }
+
+    func testReplyCarriesCollapsibleHTMLQuote() {
+        var draft = Draft.reply(to: thread([message(to: ["me@gmail.com"], text: "a < b")]), account: "me@gmail.com")
+        draft.body = "sounds good"
+        XCTAssertTrue(draft.quotedHTML.contains("class=\"gmail_quote\""))
+        XCTAssertTrue(draft.quotedHTML.contains("a &lt; b"))
+        let raw = String(decoding: MIMEBuilder.build(draft, from: "me@gmail.com", boundary: "B"), as: UTF8.self)
+        XCTAssertTrue(raw.contains("multipart/alternative; boundary=\"B-alt\""))
+        XCTAssertTrue(raw.contains("Content-Type: text/plain"))
+        XCTAssertTrue(raw.contains("Content-Type: text/html"))
+        XCTAssertTrue(raw.hasSuffix("--B-alt--\r\n"))
     }
 
     func testMIMEPreventsHeaderInjection() {
@@ -143,5 +160,96 @@ final class CoreTests: XCTestCase {
         var channel = Channel(kind: .person, name: "moo")
         channel.addresses = ["m@x.com"]
         XCTAssertEqual(channel.gmailQuery, "from:m@x.com OR to:m@x.com OR cc:m@x.com")
+    }
+
+    // MARK: History sync
+
+    private func record(_ json: String) throws -> [HistoryRecord] {
+        try JSONDecoder().decode([HistoryRecord].self, from: Data(json.utf8))
+    }
+
+    func testHistoryAppliesLabelChangesWithoutDownloading() throws {
+        let cached = ["t1": thread([message(id: "m1", labels: ["INBOX", "UNREAD"])])]
+        let records = try record(#"""
+        [{"id": "9", "labelsRemoved": [{"message": {"id": "m1", "threadId": "t1"}, "labelIds": ["UNREAD", "INBOX"]}]}]
+        """#)
+        let plan = HistoryPlan(records: records, threads: cached)
+        XCTAssertEqual(plan.threads["t1"]?.messages[0].labels, [])
+        XCTAssertEqual(plan.threads["t1"]?.historyID, "9")
+        XCTAssertTrue(plan.downloadFull.isEmpty && plan.downloadMetadata.isEmpty && plan.candidates.isEmpty)
+    }
+
+    func testHistorySortsNewMessagesByWhereTheyLanded() throws {
+        var partial = thread([message(id: "m1")])
+        partial.id = "search"
+        partial.isPartial = true
+        let cached = ["t1": thread([message(id: "m1")]), "search": partial]
+        let records = try record(#"""
+        [{"id": "9", "messagesAdded": [
+            {"message": {"id": "a", "threadId": "t1", "labelIds": ["INBOX"]}},
+            {"message": {"id": "b", "threadId": "search", "labelIds": ["INBOX"]}},
+            {"message": {"id": "c", "threadId": "new", "labelIds": ["INBOX", "UNREAD"]}},
+            {"message": {"id": "d", "threadId": "promo", "labelIds": ["INBOX", "CATEGORY_PROMOTIONS"]}},
+            {"message": {"id": "e", "threadId": "spam", "labelIds": ["SPAM"]}}
+        ]}]
+        """#)
+        let plan = HistoryPlan(records: records, threads: cached)
+        XCTAssertEqual(plan.downloadFull, ["t1"])
+        XCTAssertEqual(plan.downloadMetadata, ["search", "new"])
+        XCTAssertEqual(plan.candidates, ["promo"])
+    }
+
+    func testHistoryDropsThreadWhenLastMessageIsDeleted() throws {
+        let cached = ["t1": thread([message(id: "m1")])]
+        let records = try record(#"[{"id": "9", "messagesDeleted": [{"message": {"id": "m1", "threadId": "t1"}}]}]"#)
+        XCTAssertNil(HistoryPlan(records: records, threads: cached).threads["t1"])
+    }
+
+    func testOldThreadCacheStillDecodes() throws {
+        let old = try JSONEncoder().encode(thread([message()]))
+        var json = try JSONSerialization.jsonObject(with: old) as! [String: Any]
+        json["partial"] = nil
+        let decoded = try JSONDecoder().decode(MailThread.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertFalse(decoded.isPartial)
+    }
+
+    // MARK: Questions, projects and sent threads
+
+    func testFindsQuestionSentences() {
+        let text = "Hi Jade,\nAre you free Thursday? I booked the room. Can Sam come too?\n> Old question?"
+        let found = QuestionFinder.ranges(in: text).map { String(text[$0]) }
+        XCTAssertEqual(found, ["Are you free Thursday?", "Can Sam come too?", "> Old question?"])
+    }
+
+    func testQuestionInsideQuotesCounts() {
+        let text = "She asked \"is it on?\" Then left."
+        XCTAssertEqual(QuestionFinder.ranges(in: text).map { String(text[$0]) }, ["She asked \"is it on?\""])
+    }
+
+    func testUnansweredSentThreadIsInTimeline() {
+        XCTAssertTrue(thread([message(labels: ["SENT"])]).inTimeline)
+        // Answered and later archived: no longer in the timeline.
+        XCTAssertFalse(thread([message(id: "a", labels: ["SENT"]), message(id: "b", from: "b@x.com", labels: [])]).inTimeline)
+        XCTAssertFalse(thread([message(labels: ["SENT", "TRASH"])]).inTimeline)
+    }
+
+    func testProjectHoldsOnlyItsThreads() {
+        var project = Channel(kind: .project, name: "dublin show")
+        project.threadIDs = ["t1"]
+        XCTAssertTrue(thread([message()]).belongs(to: project))
+        project.threadIDs = []
+        XCTAssertFalse(thread([message()]).belongs(to: project))
+    }
+
+    func testChannelSavedBeforeProjectsStillDecodes() throws {
+        let json = #"{"id": "c1", "kind": "person", "name": "moo", "addresses": ["a@x.com"]}"#
+        let channel = try JSONDecoder().decode(Channel.self, from: Data(json.utf8))
+        XCTAssertEqual(channel.addresses, ["a@x.com"])
+        XCTAssertTrue(channel.threadIDs.isEmpty)
+    }
+
+    func testHistoryFetchesThreadYouStarted() throws {
+        let records = try record(#"[{"id": "9", "messagesAdded": [{"message": {"id": "s", "threadId": "mine", "labelIds": ["SENT"]}}]}]"#)
+        XCTAssertEqual(HistoryPlan(records: records, threads: [:]).downloadMetadata, ["mine"])
     }
 }

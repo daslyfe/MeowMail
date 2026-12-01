@@ -16,6 +16,9 @@ struct Draft: Hashable {
     var inReplyTo: String?
     var references: String?
     var quoted: String = ""
+    /// The same history as HTML, wrapped the way Gmail marks quotes so mail
+    /// clients fold it away instead of showing the whole chain.
+    var quotedHTML: String = ""
     var attachments: [OutgoingAttachment] = []
 
     static let attachmentLimit = 25 * 1024 * 1024
@@ -39,11 +42,22 @@ struct Draft: Hashable {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "EEE, MMM d, yyyy 'at' h:mm a"
+        let sender = last.from.name.map { "\($0) <\(last.from.email)>" } ?? "<\(last.from.email)>"
+        let attribution = "On \(formatter.string(from: last.date)) \(sender) wrote:"
+        // Normalise CRLF first: splitting "\r\n" on .newlines yields an extra
+        // empty line for every real one.
         let history = last.fullText
-            .components(separatedBy: .newlines)
-            .map { "> \($0)" }
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+            .map { $0.isEmpty ? ">" : "> \($0)" }
             .joined(separator: "\n")
-        let quoted = "On \(formatter.string(from: last.date)), \(last.from.display) wrote:\n\(history)"
+        let quoted = "\(attribution)\n\(history)"
+        let previousHTML = last.html.map(HTMLQuote.bodyContent) ?? HTMLQuote.escape(last.fullText)
+        let quotedHTML = """
+        <div class="gmail_quote"><div dir="ltr" class="gmail_attr">\(HTMLQuote.escape(attribution))<br></div>\
+        <blockquote class="gmail_quote" style="margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex">\
+        \(previousHTML)</blockquote></div>
+        """
 
         return Draft(threadID: thread.id,
                      to: to.map(\.email).joined(separator: ", "),
@@ -51,7 +65,8 @@ struct Draft: Hashable {
                      subject: subject,
                      inReplyTo: last.messageIDHeader,
                      references: references.isEmpty ? nil : references,
-                     quoted: quoted)
+                     quoted: quoted,
+                     quotedHTML: quotedHTML)
     }
 
     /// Recipients who have not been on this thread before.
@@ -82,12 +97,21 @@ enum MIMEBuilder {
         add("MIME-Version", "1.0")
 
         let text = draft.quoted.isEmpty ? draft.body : "\(draft.body)\n\n\(draft.quoted)"
-        let bodyPart = """
-        Content-Type: text/plain; charset="UTF-8"\r
-        Content-Transfer-Encoding: base64\r
-        \r
-        \(wrappedBase64(Data(text.replacingOccurrences(of: "\n", with: "\r\n").utf8)))\r\n
-        """
+        let plainPart = textPart("text/plain", text.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\n", with: "\r\n"))
+        let bodyPart: String
+        if draft.quotedHTML.isEmpty {
+            bodyPart = plainPart
+        } else {
+            // A reply carries an HTML version too, so the quoted history sits
+            // in a gmail_quote block that clients collapse.
+            let html = "<div dir=\"ltr\">\(HTMLQuote.escape(draft.body))</div><br>\(draft.quotedHTML)"
+            let alternative = "\(boundary)-alt"
+            bodyPart = "Content-Type: multipart/alternative; boundary=\"\(alternative)\"\r\n\r\n"
+                + "--\(alternative)\r\n\(plainPart)"
+                + "--\(alternative)\r\n\(textPart("text/html", html))"
+                + "--\(alternative)--\r\n"
+        }
 
         var data = Data()
         if draft.attachments.isEmpty {
@@ -115,6 +139,11 @@ enum MIMEBuilder {
         return data
     }
 
+    private static func textPart(_ type: String, _ text: String) -> String {
+        "Content-Type: \(type); charset=\"UTF-8\"\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+            + wrappedBase64(Data(text.utf8)) + "\r\n"
+    }
+
     /// Strips line breaks so user input can never inject extra headers.
     private static func sanitize(_ value: String) -> String {
         value.components(separatedBy: .newlines).joined(separator: " ")
@@ -140,5 +169,28 @@ enum MIMEBuilder {
 
     private static func wrappedBase64(_ data: Data) -> String {
         data.base64EncodedString(options: [.lineLength76Characters, .endLineWithCarriageReturn, .endLineWithLineFeed])
+    }
+}
+
+enum HTMLQuote {
+    /// Escapes plain text for HTML, keeping its line breaks.
+    static func escape(_ text: String) -> String {
+        text.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\n", with: "<br>")
+    }
+
+    /// The part of an HTML message that belongs inside a quote: no document
+    /// wrapper, head, styles or scripts.
+    static func bodyContent(_ html: String) -> String {
+        var text = html
+        for pattern in ["(?is)<head\\b.*?</head\\s*>", "(?is)<(style|script|title)\\b.*?</\\1\\s*>",
+                        "(?is)<!doctype[^>]*>", "(?is)</?(html|body)\\b[^>]*>"] {
+            text = text.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
