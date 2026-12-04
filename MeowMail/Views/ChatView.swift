@@ -8,6 +8,7 @@ struct ChatView: View {
     var thread: MailThread
     var onBack: (() -> Void)? = nil
     @State private var draft = Draft()
+    @State private var showFiles = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -32,7 +33,10 @@ struct ChatView: View {
                     proxy.scrollTo(thread.messages.last?.id, anchor: .bottom)
                 }
             }
-            Composer(draft: $draft, thread: thread)
+            if showFiles && !threadFiles.isEmpty {
+                ThreadFilesBox(files: threadFiles)
+            }
+            Composer(draft: $draft, thread: thread, showAttachments: $showFiles, fileCount: threadFiles.count)
         }
         .background(Theme.bg)
         .onAppear { resetDraft() }
@@ -50,6 +54,13 @@ struct ChatView: View {
             }
         } trailing: {
             Readout(text: "PPL:\(thread.participants.count) MSG:\(thread.messages.count)", tone: .idle)
+        }
+    }
+
+    /// Every attachment in the thread, oldest first, with who sent it.
+    private var threadFiles: [ThreadFile] {
+        thread.messages.flatMap { message in
+            message.attachments.map { ThreadFile(attachment: $0, message: message) }
         }
     }
 
@@ -89,8 +100,6 @@ private struct MessageRow: View {
     var message: Message
     var grouped: Bool
     @State private var showOriginal = false
-    @State private var previewURL: URL?
-    @State private var loadingAttachment: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -109,7 +118,6 @@ private struct MessageRow: View {
         .overlay(alignment: .top) {
             if !grouped { Rectangle().fill(Theme.border).frame(height: 1) }
         }
-        .quickLookPreview($previewURL)
     }
 
     private var canToggle: Bool { !message.isRichLayout && message.fullText != message.chatText }
@@ -144,26 +152,199 @@ private struct MessageRow: View {
     }
 
     private var attachmentChips: some View {
+        AttachmentList(files: message.attachments.map { ThreadFile(attachment: $0, message: message) },
+                       showSender: false)
+            .padding(.top, 4)
+    }
+}
+
+struct ThreadFile: Identifiable {
+    var attachment: AttachmentRef
+    var message: Message
+    var id: String { attachment.id }
+}
+
+/// The thread's files, docked above the composer, with filter and sort controls.
+private struct ThreadFilesBox: View {
+    var files: [ThreadFile]
+    @State private var kind: FileKind = .all
+    @State private var sender: String?
+    @State private var search = ""
+    @State private var sort: FileSort = .date
+    @State private var ascending = false
+
+    private var senders: [String] {
+        var seen: Set<String> = []
+        return files.compactMap { file in
+            let name = senderName(file.message)
+            return seen.insert(name).inserted ? name : nil
+        }
+    }
+
+    private var shown: [ThreadFile] {
+        let query = search.trimmingCharacters(in: .whitespaces).lowercased()
+        let filtered = files.filter { file in
+            (kind == .all || FileKind.of(file.attachment) == kind)
+                && (sender == nil || senderName(file.message) == sender)
+                && (query.isEmpty || file.attachment.filename.lowercased().contains(query))
+        }
+        let sorted = filtered.sorted { a, b in
+            switch sort {
+            case .date: a.message.date < b.message.date
+            case .name: a.attachment.filename.localizedStandardCompare(b.attachment.filename) == .orderedAscending
+            case .size: a.attachment.size < b.attachment.size
+            case .from: senderName(a.message) < senderName(b.message)
+            }
+        }
+        return ascending ? sorted : sorted.reversed()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Text("FILTER").foregroundStyle(Theme.muted)
+                ForEach(FileKind.allCases) { option in
+                    Button(option.label) { kind = option }
+                        .buttonStyle(.term(active: kind == option))
+                        .accessibilityLabel("Show \(option.label.lowercased())")
+                }
+                if senders.count > 1 { senderMenu }
+            }
+            .font(.mono())
+            HStack(spacing: 10) {
+                Text("SORT").foregroundStyle(Theme.muted)
+                ForEach(FileSort.allCases) { option in
+                    Button(option == sort ? "\(option.label)\(ascending ? "↑" : "↓")" : option.label) {
+                        if sort == option { ascending.toggle() } else { sort = option; ascending = option.defaultAscending }
+                    }
+                    .buttonStyle(.term(active: sort == option))
+                    .accessibilityLabel("Sort by \(option.label.lowercased())")
+                }
+            }
+            .font(.mono())
+            if files.count > 3 {
+                TextField("", text: $search, prompt: Text("FIND A FILE").foregroundStyle(Theme.muted))
+                    .termInput()
+                    .autocorrectionDisabled()
+            }
+            ScrollView {
+                if shown.isEmpty {
+                    Readout(text: "NO FILES MATCH", tone: .idle)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    AttachmentList(files: shown, showSender: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .frame(maxHeight: 180)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 6)
+        .padding(.horizontal, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.bg)
+        .hairline(.top)
+    }
+
+    private var senderMenu: some View {
+        Menu {
+            Button("EVERYONE") { sender = nil }
+            ForEach(senders, id: \.self) { name in
+                Button(name) { sender = name }
+            }
+        } label: {
+            Text("FROM:\(sender ?? "ALL")")
+                .font(.mono(Theme.label))
+                .foregroundStyle(sender == nil ? Theme.text : Theme.accent)
+                .lineLimit(1)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("Filter by sender")
+    }
+}
+
+private func senderName(_ message: Message) -> String {
+    message.isFromMe ? "YOU" : message.from.firstName.uppercased()
+}
+
+private enum FileKind: CaseIterable, Identifiable {
+    case all, images, docs, other
+    var id: Self { self }
+
+    var label: String {
+        switch self {
+        case .all: "ALL"
+        case .images: "IMG"
+        case .docs: "DOC"
+        case .other: "OTHER"
+        }
+    }
+
+    static func of(_ attachment: AttachmentRef) -> FileKind {
+        let mime = attachment.mimeType.lowercased()
+        let ext = URL(fileURLWithPath: attachment.filename).pathExtension.lowercased()
+        if mime.hasPrefix("image/") { return .images }
+        let docWords = ["pdf", "word", "text/", "spreadsheet", "excel", "presentation", "powerpoint", "rtf", "csv", "opendocument"]
+        let docExts: Set = ["pdf", "doc", "docx", "txt", "md", "rtf", "csv", "xls", "xlsx", "ppt", "pptx", "pages", "numbers", "key", "odt"]
+        if docWords.contains(where: mime.contains) || docExts.contains(ext) { return .docs }
+        return .other
+    }
+}
+
+private enum FileSort: CaseIterable, Identifiable {
+    case date, name, size, from
+    var id: Self { self }
+
+    var label: String {
+        switch self {
+        case .date: "DATE"
+        case .name: "NAME"
+        case .size: "SIZE"
+        case .from: "FROM"
+        }
+    }
+
+    /// Newest and biggest first; names A to Z.
+    var defaultAscending: Bool { self == .name || self == .from }
+}
+
+/// `>>OPEN` rows that download an attachment and show it in Quick Look.
+private struct AttachmentList: View {
+    @Environment(AppStore.self) private var store
+    var files: [ThreadFile]
+    var showSender: Bool
+    @State private var previewURL: URL?
+    @State private var loading: String?
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            ForEach(message.attachments) { attachment in
+            ForEach(files) { file in
                 Button {
                     Task {
-                        loadingAttachment = attachment.id
-                        previewURL = await store.download(attachment: attachment, messageID: message.id)
-                        loadingAttachment = nil
+                        loading = file.id
+                        previewURL = await store.download(attachment: file.attachment, messageID: file.message.id)
+                        loading = nil
                     }
                 } label: {
                     HStack(spacing: 8) {
-                        Text(loadingAttachment == attachment.id ? "[..]" : ">>OPEN")
-                        Text(attachment.filename).lineLimit(1).truncationMode(.middle)
-                        Text(attachment.sizeText.uppercased()).foregroundStyle(Theme.muted)
+                        Text(loading == file.id ? "[..]" : ">>OPEN")
+                        Text(file.attachment.filename).lineLimit(1).truncationMode(.middle)
+                        Text(file.attachment.sizeText.uppercased()).foregroundStyle(Theme.muted)
+                        if showSender {
+                            Text("// \(senderName(file.message)) \(file.message.date.chatStamp)")
+                                .foregroundStyle(Theme.muted).lineLimit(1)
+                        }
                     }
                 }
-                .buttonStyle(.term(active: loadingAttachment == attachment.id))
-                .accessibilityLabel("Open \(attachment.filename)")
+                .buttonStyle(.term(active: loading == file.id))
+                .accessibilityLabel("Open \(file.attachment.filename)")
             }
         }
-        .padding(.top, 4)
+        .quickLookPreview($previewURL)
     }
 }
 
@@ -191,6 +372,8 @@ struct Composer: View {
     @Environment(AppStore.self) private var store
     @Binding var draft: Draft
     var thread: MailThread?
+    var showAttachments: Binding<Bool>? = nil
+    var fileCount = 0
     var onSent: () -> Void = {}
 
     @State private var showRecipients = false
@@ -241,6 +424,14 @@ struct Composer: View {
                     .buttonStyle(.term)
                     .accessibilityLabel("Attach photo")
                 Spacer()
+                if let showAttachments, fileCount > 0 {
+                    Button("\(showAttachments.wrappedValue ? "[-]" : "[+]") SHOW ATTACHMENTS (\(fileCount))") {
+                        showAttachments.wrappedValue.toggle()
+                    }
+                    .buttonStyle(.term(active: showAttachments.wrappedValue))
+                    .lineLimit(1)
+                    .accessibilityLabel(showAttachments.wrappedValue ? "Hide attachments" : "Show \(fileCount) attachments")
+                }
                 Button(isSending ? ">>SENDING..." : ">>SEND") {
                     if newPeople.isEmpty { send() } else { confirmNewPeople = true }
                 }
