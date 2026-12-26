@@ -7,6 +7,50 @@ struct OutgoingAttachment: Identifiable, Hashable {
     var data: Data
 }
 
+/// Suggests people you've emailed while a To or CC field is being typed.
+enum RecipientCompletion {
+    /// The partial name or address after the last comma.
+    static func token(in field: String) -> String {
+        let last = field.split(separator: ",", omittingEmptySubsequences: false).last ?? ""
+        return last.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Contacts matching the token being typed, best first: a name or address
+    /// that starts with it, then one with a word that starts with it, then any other match.
+    static func suggestions(for field: String, from contacts: [Address], limit: Int = 5) -> [Address] {
+        let typed = token(in: field).lowercased()
+        guard !typed.isEmpty else { return [] }
+        let chosen = Set(Address.parseList(field).map(\.email))
+        func rank(_ person: Address) -> Int? {
+            let name = person.name?.lowercased() ?? ""
+            if name.hasPrefix(typed) || person.email.hasPrefix(typed) { return 0 }
+            let separator: (Character) -> Bool = { !$0.isLetter && !$0.isNumber }
+            let words = name.split(whereSeparator: separator) + person.email.split(whereSeparator: separator)
+            if words.contains(where: { $0.hasPrefix(typed) }) { return 1 }
+            if name.contains(typed) || person.email.contains(typed) { return 2 }
+            return nil
+        }
+        var ranked: [(person: Address, rank: Int)] = []
+        for person in contacts where !chosen.contains(person.email) {
+            if let score = rank(person) { ranked.append((person, score)) }
+        }
+        ranked.sort { a, b in
+            if a.rank != b.rank { return a.rank < b.rank }
+            return a.person.display.lowercased() < b.person.display.lowercased()
+        }
+        return ranked.prefix(limit).map(\.person)
+    }
+
+    /// The field with the token being typed replaced by `person`, ready for the next name.
+    static func complete(_ field: String, with person: Address) -> String {
+        var parts = field.split(separator: ",", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        parts.removeLast()
+        parts.removeAll { $0.isEmpty }
+        return (parts + [person.email]).joined(separator: ", ") + ", "
+    }
+}
+
 struct Draft: Hashable {
     var threadID: String?
     var to: String = ""

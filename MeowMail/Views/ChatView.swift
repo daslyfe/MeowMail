@@ -22,7 +22,7 @@ struct ChatView: View {
                                 .padding(.vertical, 6)
                         }
                         ForEach(Array(thread.messages.enumerated()), id: \.element.id) { index, message in
-                            MessageRow(message: message, grouped: isGrouped(index))
+                            MessageRow(message: message, grouped: isGrouped(index), hiddenLines: hiddenLines)
                                 .id(message.id)
                         }
                     }
@@ -56,6 +56,9 @@ struct ChatView: View {
             Readout(text: "PPL:\(thread.participants.count) MSG:\(thread.messages.count)", tone: .idle)
         }
     }
+
+    /// Lines the channel this thread was opened from hides, such as signatures.
+    private var hiddenLines: [String] { store.selectedChannel?.hiddenLines ?? [] }
 
     /// Every attachment in the thread, oldest first, with who sent it.
     private var threadFiles: [ThreadFile] {
@@ -99,6 +102,7 @@ private struct MessageRow: View {
     @Environment(AppStore.self) private var store
     var message: Message
     var grouped: Bool
+    var hiddenLines: [String] = []
     @State private var showOriginal = false
 
     var body: some View {
@@ -120,7 +124,9 @@ private struct MessageRow: View {
         }
     }
 
-    private var canToggle: Bool { !message.isRichLayout && message.fullText != message.chatText }
+    private var chatText: String { LineFilter.apply(message.chatText, hiding: hiddenLines) }
+
+    private var canToggle: Bool { !message.isRichLayout && message.fullText != chatText }
 
     private var heading: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -143,7 +149,7 @@ private struct MessageRow: View {
         if message.isRichLayout, let html = message.html {
             HTMLMessageView(html: html)
         } else {
-            Text(LinkedText.make(showOriginal ? message.fullText : message.chatText))
+            Text(LinkedText.make(showOriginal ? message.fullText : chatText))
                 .font(.mono(Theme.body))
                 .lineSpacing(Theme.body * 0.4)
                 .tint(Theme.accent)
@@ -381,6 +387,10 @@ struct Composer: View {
     @State private var photos: [PhotosPickerItem] = []
     @State private var isSending = false
     @State private var confirmNewPeople = false
+    @State private var contacts: [Address] = []
+    @FocusState private var focusedField: RecipientField?
+
+    private enum RecipientField { case to, cc }
 
     private var isTooLarge: Bool { draft.attachmentBytes > Draft.attachmentLimit }
 
@@ -403,8 +413,8 @@ struct Composer: View {
                     .accessibilityLabel("Edit recipients")
             }
             if showRecipients || thread == nil {
-                recipientField("TO", text: $draft.to)
-                recipientField("CC", text: $draft.cc)
+                recipientField("TO", .to, text: $draft.to)
+                recipientField("CC", .cc, text: $draft.cc)
             }
             if !draft.attachments.isEmpty { pendingAttachments }
             if isTooLarge {
@@ -449,6 +459,9 @@ struct Composer: View {
             guard case .success(let urls) = result else { return }
             for url in urls { addFile(url) }
         }
+        .onChange(of: focusedField) { _, field in
+            if field != nil && contacts.isEmpty { contacts = store.knownContacts }
+        }
         .onChange(of: photos) { _, items in
             Task { await addPhotos(items) }
         }
@@ -465,16 +478,46 @@ struct Composer: View {
         return "REPLY TO \(people.uppercased())"
     }
 
-    private func recipientField(_ label: String, text: Binding<String>) -> some View {
-        HStack(spacing: 12) {
-            Text(label).frame(width: 24, alignment: .leading)
-            TextField("", text: text, prompt: Text("name@example.com, ...").foregroundStyle(Theme.muted))
-                .termInput()
-                .autocorrectionDisabled()
-                #if os(iOS)
-                .textInputAutocapitalization(.never)
-                .keyboardType(.emailAddress)
-                #endif
+    private func recipientField(_ label: String, _ field: RecipientField, text: Binding<String>) -> some View {
+        let suggestions = focusedField == field
+            ? RecipientCompletion.suggestions(for: text.wrappedValue, from: contacts) : []
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 12) {
+                Text(label).frame(width: 24, alignment: .leading)
+                TextField("", text: text, prompt: Text("name or name@example.com, ...").foregroundStyle(Theme.muted))
+                    .termInput()
+                    .autocorrectionDisabled()
+                    .focused($focusedField, equals: field)
+                    .onSubmit {
+                        // Return picks the top suggestion and keeps typing in the same field.
+                        if let first = suggestions.first {
+                            text.wrappedValue = RecipientCompletion.complete(text.wrappedValue, with: first)
+                            focusedField = field
+                        }
+                    }
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.emailAddress)
+                    #endif
+            }
+            ForEach(suggestions, id: \.email) { person in
+                Button {
+                    text.wrappedValue = RecipientCompletion.complete(text.wrappedValue, with: person)
+                    focusedField = field
+                } label: {
+                    HStack(spacing: 8) {
+                        Text(person.display).lineLimit(1)
+                        if person.name != nil {
+                            Text(person.email).font(.mono(Theme.small)).foregroundStyle(Theme.muted).lineLimit(1)
+                        }
+                    }
+                    .padding(.vertical, 3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(RowButtonStyle(selected: false))
+                .padding(.leading, 36)
+                .accessibilityLabel("Add \(person.display)")
+            }
         }
     }
 

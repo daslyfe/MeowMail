@@ -17,6 +17,7 @@ struct HelpView: View {
                     ])
                     HelpSection(title: "CHANNELS", notes: [
                         ">>NEW: WRITE A NEW EMAIL.",
+                        "TO / CC: TYPE PART OF A NAME OR ADDRESS, THEN CLICK A SUGGESTION OR PRESS RETURN FOR THE TOP ONE.",
                         "# THREADS: YOUR INBOX WITHOUT THE PROMOTIONS AND SOCIAL TABS, PLUS THREADS YOU STARTED THAT NOBODY HAS ANSWERED YET.",
                         "NEW:N: THREADS WITH UNREAD MAIL THAT ARRIVED SINCE YOU LAST OPENED THE CHANNEL.",
                     ])
@@ -24,6 +25,7 @@ struct HelpView: View {
                         "[+]: MAKE A CHANNEL FOR ONE OR MORE EMAIL ADDRESSES. IT SHOWS EVERY THREAD THEY ARE ON AS SENDER, TO OR CC, ARCHIVED ONES INCLUDED.",
                         "PEOPLE YOU'VE EMAILED: CLICK A NAME TO ADD THEIR ADDRESS. THE FIRST ONE ALSO NAMES THE CHANNEL.",
                         "EDIT CHANNEL / DELETE CHANNEL: RIGHT-CLICK OR LONG-PRESS A CHANNEL.",
+                        "HIDDEN LINES (IN EDIT CHANNEL): PASTE A SIGNATURE TO HIDE THOSE LINES IN THAT CHANNEL.",
                     ])
                     HelpSection(title: "PROJECTS", notes: [
                         "[+]: MAKE A PROJECT, SUCH AS ONE FOR A SHOW OR A TRIP. IT HOLDS ONLY THE THREADS YOU PUT IN IT.",

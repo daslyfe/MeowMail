@@ -106,6 +106,25 @@ enum QuoteStripper {
     }
 }
 
+enum LineFilter {
+    /// Removes every line of `text` that matches one of `hidden` as a whole line,
+    /// ignoring case and spacing. Falls back to the full text if that would leave
+    /// nothing, so a message can never appear blank.
+    static func apply(_ text: String, hiding hidden: [String]) -> String {
+        let keys = Set(hidden.map(normalize).filter { !$0.isEmpty })
+        guard !keys.isEmpty else { return text }
+        let kept = text.components(separatedBy: "\n").filter { !keys.contains(normalize($0)) }
+        let result = kept.joined(separator: "\n")
+            .replacingOccurrences(of: "\n{3,}", with: "\n\n", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return result.isEmpty ? text : result
+    }
+
+    private static func normalize(_ line: String) -> String {
+        line.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+    }
+}
+
 enum QuestionFinder {
     private static let closers = CharacterSet(charactersIn: "\"'\u{201D}\u{2019})]*_")
 

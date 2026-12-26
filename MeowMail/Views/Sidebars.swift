@@ -163,6 +163,7 @@ struct ChannelEditor: View {
     @State var channel: Channel
     @State private var addressText = ""
     @State private var filter = ""
+    @State private var hiddenText = ""
 
     private var parsed: Set<String> { Set(Address.parseList(addressText).map(\.email)) }
 
@@ -188,6 +189,9 @@ struct ChannelEditor: View {
                 Button(">>CANCEL") { dismiss() }.buttonStyle(.term)
                 Button(">>SAVE") {
                     if !isProject { channel.addresses = parsed }
+                    channel.hiddenLines = hiddenText.components(separatedBy: .newlines)
+                        .map { $0.trimmingCharacters(in: .whitespaces) }
+                        .filter { !$0.isEmpty }
                     store.saveChannel(channel)
                     dismiss()
                 }
@@ -200,6 +204,7 @@ struct ChannelEditor: View {
                     TextField("", text: $channel.name, prompt: Text("NAME").foregroundStyle(Theme.muted))
                         .termInput()
                         .autocorrectionDisabled()
+                    hiddenFields
                     if !isProject { addressFields }
                 }
                 .padding(12)
@@ -207,10 +212,29 @@ struct ChannelEditor: View {
         }
         .background(Theme.bg)
         .foregroundStyle(Theme.text)
-        .onAppear { addressText = channel.addresses.sorted().joined(separator: ", ") }
+        .onAppear {
+            addressText = channel.addresses.sorted().joined(separator: ", ")
+            hiddenText = channel.hiddenLines.joined(separator: "\n")
+        }
         #if os(macOS)
-        .frame(width: 440, height: isProject ? 160 : 520)
+        .frame(width: 440, height: isProject ? 320 : 640)
         #endif
+    }
+
+    @ViewBuilder private var hiddenFields: some View {
+                    SectionTitle(title: "HIDDEN LINES").padding(.top, 8)
+                    TextField("", text: $hiddenText,
+                              prompt: Text("PASTE A SIGNATURE. ONE LINE PER LINE.").foregroundStyle(Theme.muted),
+                              axis: .vertical)
+                        .lineLimit(3...8)
+                        .termInput()
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                    Text("LINES THAT MATCH ONE OF THESE EXACTLY ARE HIDDEN IN THIS CHANNEL. [+] SHOW QUOTED STILL SHOWS THEM.")
+                        .font(.mono(Theme.small))
+                        .foregroundStyle(Theme.muted)
     }
 
     @ViewBuilder private var addressFields: some View {

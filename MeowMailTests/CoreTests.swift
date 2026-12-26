@@ -33,6 +33,44 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(QuoteStripper.strip("> question?\nanswer\n> other"), "> question?\nanswer")
     }
 
+    func testLineFilterHidesWholeMatchingLinesOnly() {
+        let text = "See you at 3.\nJade Rose\n\nHead of Cats  |  Meow Inc\n555-0100"
+        let hidden = ["jade rose", "Head of Cats | Meow Inc", "  555-0100 ", ""]
+        XCTAssertEqual(LineFilter.apply(text, hiding: hidden), "See you at 3.")
+        XCTAssertEqual(LineFilter.apply("Ask Jade Rose first", hiding: hidden), "Ask Jade Rose first")
+        XCTAssertEqual(LineFilter.apply("a\n\nx\n\nb", hiding: ["x"]), "a\n\nb")
+    }
+
+    func testLineFilterNeverReturnsBlank() {
+        XCTAssertEqual(LineFilter.apply("Jade Rose", hiding: ["Jade Rose"]), "Jade Rose")
+    }
+
+    func testOldChannelsDecodeWithoutHiddenLines() throws {
+        let json = #"{"id":"c1","kind":"person","name":"moo"}"#
+        let channel = try JSONDecoder().decode(Channel.self, from: Data(json.utf8))
+        XCTAssertEqual(channel.hiddenLines, [])
+    }
+
+    func testRecipientSuggestionsMatchPartialNames() {
+        let people = [Address(name: "Moo Sella", email: "moosella4@gmail.com"),
+                      Address(name: "Bob Moore", email: "bob@x.com"),
+                      Address(email: "jade@y.com"),
+                      Address(name: "Tim", email: "timmoo@z.com")]
+        XCTAssertEqual(RecipientCompletion.suggestions(for: "moo", from: people).map(\.email),
+                       ["moosella4@gmail.com", "bob@x.com", "timmoo@z.com"])
+        XCTAssertEqual(RecipientCompletion.suggestions(for: "moosella4@gmail.com, ja", from: people).map(\.email),
+                       ["jade@y.com"])
+        XCTAssertEqual(RecipientCompletion.suggestions(for: "moosella4@gmail.com, mo", from: people).map(\.email),
+                       ["bob@x.com", "timmoo@z.com"])
+        XCTAssertTrue(RecipientCompletion.suggestions(for: "jade@y.com, ", from: people).isEmpty)
+    }
+
+    func testRecipientCompletionReplacesOnlyTheTypedName() {
+        let moo = Address(name: "Moo Sella", email: "moosella4@gmail.com")
+        XCTAssertEqual(RecipientCompletion.complete("bob@x.com, mo", with: moo), "bob@x.com, moosella4@gmail.com, ")
+        XCTAssertEqual(RecipientCompletion.complete("mo", with: moo), "moosella4@gmail.com, ")
+    }
+
     func testNeverReturnsBlank() {
         XCTAssertEqual(QuoteStripper.strip("> only a quote"), "> only a quote")
     }

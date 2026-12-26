@@ -189,6 +189,8 @@ struct Channel: Codable, Identifiable, Hashable {
     var pinned: Set<String> = []
     var lastChecked: Date = Date()
     var threadIDs: Set<String> = []
+    /// Lines hidden from messages read in this channel, such as a sender's signature.
+    var hiddenLines: [String] = []
 
     init(kind: Kind, name: String) {
         self.kind = kind
@@ -205,6 +207,7 @@ struct Channel: Codable, Identifiable, Hashable {
         pinned = try container.decodeIfPresent(Set<String>.self, forKey: .pinned) ?? []
         lastChecked = try container.decodeIfPresent(Date.self, forKey: .lastChecked) ?? Date()
         threadIDs = try container.decodeIfPresent(Set<String>.self, forKey: .threadIDs) ?? []
+        hiddenLines = try container.decodeIfPresent([String].self, forKey: .hiddenLines) ?? []
     }
 
     static func timeline() -> Channel { Channel(kind: .all, name: "threads") }
